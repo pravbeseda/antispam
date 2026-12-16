@@ -39,7 +39,7 @@ Every 30 minutes, while Mail is running, it also looks for good mail that a serv
 4. Open Antispam, paste the API key, set the threshold, press **Save** and **Test connection**.
 5. Allow Antispam to control Mail when macOS asks; the junk review needs it.
 
-The app shows the latest 200 decisions. They also go to the system log:
+The app shows the latest 200 decisions about new mail and all decisions of the junk review. They also go to the system log:
 
 ```sh
 log show --last 1h --predicate 'subsystem == "com.kalugaman.antispam"'
@@ -51,7 +51,7 @@ The review only lists what it would move until **Move good mail from Junk to Inb
 
 - Every message is judged once.
 - Put a moved message back into Junk and it stays there, together with all other mail from its sender; the table shows it as `keepInJunk`. To start over, delete `junk-ledger.json` from the App Group container (`~/Library/Group Containers/<team id>.com.kalugaman.antispam/`): all of Junk is judged again and the rejected senders are forgotten.
-- Mail that the extension already saw on arrival is skipped: if it is in Junk now, you or the extension put it there.
+- Mail that the extension already saw on arrival is skipped: if it is in Junk now, you or the extension put it there. MailKit does not say which account a message came to, so this also skips a copy in the Junk of another account.
 - `promo` and anything below the threshold stays in Junk.
 
 Run it by hand:
