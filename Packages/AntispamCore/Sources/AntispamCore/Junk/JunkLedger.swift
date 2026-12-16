@@ -18,7 +18,7 @@ public actor JunkLedger {
         return try JSONDecoder().decode([String: DecisionRecord].self, from: Data(contentsOf: fileURL))
     }
 
-    func unfinishedMoves() throws -> [(key: JunkMessage.Key, record: DecisionRecord)] {
+    func unconfirmedMoves() throws -> [(key: JunkMessage.Key, record: DecisionRecord)] {
         try records().compactMap { key, record in
             guard record.action == .movingToInbox, let key = JunkMessage.Key(key) else { return nil }
             return (key, record)

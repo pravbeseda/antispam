@@ -3,10 +3,10 @@ import Testing
 @testable import AntispamCore
 
 private actor FakeMail: JunkMailbox {
-    enum Move {
+    enum Move: Equatable {
         case stays
-        /// Gmail ignores the Inbox label of a fresh copy: it is gone from the Inbox after the next sync.
-        case fallsIntoArchive
+        /// Gmail ignores the Inbox label of a fresh copy, which shows only once Mail has synced.
+        case fallsIntoArchive(afterSyncs: Int, inInboxUntilThen: Bool = true)
         case ignored
     }
 
@@ -16,6 +16,7 @@ private actor FakeMail: JunkMailbox {
     private(set) var moved: [JunkMessage] = []
     private(set) var read: [JunkMessage] = []
     private(set) var syncs = 0
+    private var falling: [(message: JunkMessage, syncsLeft: Int)] = []
     private var failingMoves: Int
     private var failingSyncs: Int
     private var failingArchiveMoves: Int
@@ -50,7 +51,12 @@ private actor FakeMail: JunkMailbox {
         moved.append(message)
         guard move != .ignored else { return }
         junk.removeAll { $0 == message }
-        if move == .stays { inbox.append(message) } else { archive.append(message) }
+        switch move {
+        case .stays, .ignored: inbox.append(message)
+        case let .fallsIntoArchive(afterSyncs, inInboxUntilThen):
+            falling.append((message, afterSyncs))
+            if inInboxUntilThen { inbox.append(message) }
+        }
     }
 
     func sync() throws {
@@ -59,6 +65,12 @@ private actor FakeMail: JunkMailbox {
             failingSyncs -= 1
             throw JevError.invalidResponse
         }
+        falling = falling.map { ($0.message, $0.syncsLeft - 1) }
+        for (message, _) in falling.filter({ $0.syncsLeft == 0 }) {
+            inbox.removeAll { $0 == message }
+            archive.append(message)
+        }
+        falling.removeAll { $0.syncsLeft == 0 }
     }
 
     func inboxMessageIDs(account: String) -> Set<String> {
@@ -77,7 +89,7 @@ private actor FakeMail: JunkMailbox {
 
     func receive(_ messages: JunkMessage...) { junk.append(contentsOf: messages) }
 
-    func emptyArchive() { archive = [] }
+    func emptyInbox() { inbox = [] }
 }
 
 private func message(_ messageID: String, from sender: String = "Shop <News@shop.example>", account: String = "work") -> JunkMessage {
@@ -120,8 +132,8 @@ private func message(_ messageID: String, from sender: String = "Shop <News@shop
         let record = try #require(summary.records.first)
         #expect(record.from == "Shop <News@shop.example>")
         #expect(record.subject == "one")
-        #expect(record.outcome == .classified(Classification(category: .legit, confidence: 0.95), .moveToInbox))
-        #expect(try await actions() == [.moveToInbox])
+        #expect(record.outcome == .classified(Classification(category: .legit, confidence: 0.95), .movingToInbox))
+        #expect(try await actions() == [.movingToInbox])
     }
 
     @Test(arguments: [(SpamCategory.legit, 0.89), (.promo, 0.99), (.spam, 0.5), (.phishing, 0.5)])
@@ -165,7 +177,7 @@ private func message(_ messageID: String, from sender: String = "Shop <News@shop
 
         #expect(await mailbox.moved.map(\.messageID) == ["one", "bank"])
         #expect(await mailbox.read.map(\.messageID) == ["one", "suggested", "bank"])
-        #expect(summary.records.map(\.action) == [.keepInJunk, .moveToInbox])
+        #expect(summary.records.map(\.action) == [.keepInJunk, .movingToInbox])
     }
 
     @Test func aCopyInAnotherAccountIsNotAPutBackMessage() async throws {
@@ -196,44 +208,65 @@ private func message(_ messageID: String, from sender: String = "Shop <News@shop
     }
 
     @Test func aMessageThatGmailLeftInTheArchiveIsMovedAgain() async throws {
-        let mailbox = FakeMail([message("one")], move: .fallsIntoArchive)
+        let mailbox = FakeMail([message("one")], move: .fallsIntoArchive(afterSyncs: 1))
         let summary = try await run(mailbox)
 
         #expect(summary.failures.isEmpty)
-        #expect(summary.records.map(\.action) == [.moveToInbox])
+        #expect(summary.records.map(\.action) == [.movingToInbox, .moveToInbox])
+        #expect(await mailbox.inbox.map(\.messageID) == ["one"])
+        #expect(try await actions() == [.moveToInbox])
+    }
+
+    @Test(arguments: [true, false])
+    func aSlowSyncDoesNotLeaveTheMessageInTheArchive(inInboxUntilThen: Bool) async throws {
+        let mailbox = FakeMail([message("one")], move: .fallsIntoArchive(afterSyncs: 2, inInboxUntilThen: inInboxUntilThen))
+        #expect(try await run(mailbox).failures.isEmpty)
+        #expect(try await actions() == [.movingToInbox])
+
+        // Even with moving turned off in between: the message is in neither Junk nor the Inbox.
+        #expect(try await run(mailbox, moving: false).failures.isEmpty)
         #expect(await mailbox.inbox.map(\.messageID) == ["one"])
         #expect(try await actions() == [.moveToInbox])
     }
 
     @Test func aMoveIsFinishedByTheNextRun() async throws {
-        let interrupted = FakeMail([message("one")], move: .fallsIntoArchive, failingSyncs: 1)
-        let stubborn = FakeMail([message("two")], move: .fallsIntoArchive, failingArchiveMoves: 1)
+        let interrupted = FakeMail([message("one")], move: .fallsIntoArchive(afterSyncs: 1), failingSyncs: 1)
+        let stubborn = FakeMail([message("two")], move: .fallsIntoArchive(afterSyncs: 1), failingArchiveMoves: 1)
         for mailbox in [interrupted, stubborn] {
             #expect(try await run(mailbox).failures.count == 1)
             #expect(try await actions().first == .movingToInbox)
-            // Even with moving turned off in between: the message is in neither Junk nor the Inbox.
-            #expect(try await run(mailbox, moving: false).failures.isEmpty)
+            #expect(try await run(mailbox).failures.isEmpty)
             #expect(await mailbox.inbox.count == 1)
             #expect(try await actions().first == .moveToInbox)
         }
     }
 
-    @Test func aMessageTheUserRemovedMeanwhileIsLeftAlone() async throws {
-        let mailbox = FakeMail([message("one")], move: .fallsIntoArchive, failingSyncs: 1)
+    @Test func puttingAMessageBackBeforeTheMoveIsConfirmedCounts() async throws {
+        let mailbox = FakeMail([message("one")])
         try await run(mailbox)
-        await mailbox.emptyArchive()
+        #expect(try await actions() == [.movingToInbox])
+        await mailbox.receive(message("one"))
+        try await run(mailbox)
+
+        #expect(await mailbox.moved.count == 1)
+        #expect(try await actions() == [.keepInJunk])
+    }
+
+    @Test func aMessageTheUserRemovedMeanwhileIsLeftAlone() async throws {
+        let mailbox = FakeMail([message("one")])
+        try await run(mailbox)
+        await mailbox.emptyInbox()
         #expect(try await run(mailbox).failures.isEmpty)
         #expect(try await actions() == [.moveToInbox])
     }
 
-    @Test func waitsForMailOnlyAfterAMove() async throws {
+    @Test func waitsForMailOnlyWhileAMoveIsUnconfirmed() async throws {
         let mailbox = FakeMail([message("one")])
-        try await run(mailbox, moving: false)
-        #expect(await mailbox.syncs == 0)
-        try await run(mailbox)
-        #expect(await mailbox.syncs == 1)
-        try await run(mailbox)
-        #expect(await mailbox.syncs == 1)
+        for (moving, syncs) in [(false, 0), (true, 1), (true, 2), (true, 2)] {
+            try await run(mailbox, moving: moving)
+            #expect(await mailbox.syncs == syncs)
+        }
+        #expect(try await actions() == [.moveToInbox])
     }
 
     @Test func skipsMailSeenOnArrival() async throws {

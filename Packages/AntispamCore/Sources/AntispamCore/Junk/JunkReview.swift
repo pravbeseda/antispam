@@ -79,6 +79,7 @@ public struct JunkReview: Sendable {
         let rejectedSenders = Set(known.values.filter { $0.action == .keepInJunk }.compactMap(\.senderAddress))
         // The extension sees mail that arrives in Inbox: if it is in Junk now, the user or the extension put it there.
         let seen = try await seenOnArrival.values()
+        var movedNow: Set<JunkMessage.Key> = []
 
         for message in messages {
             if let sender = DecisionRecord.senderAddress(in: message.sender), rejectedSenders.contains(sender) { continue }
@@ -88,7 +89,8 @@ public struct JunkReview: Sendable {
                 let record = if let decided { decided } else { try await judge(message) }
                 if moving, shouldMove(record) {
                     try await mailbox.moveToInbox(message)
-                    try await ledger.save(record.changed(to: .movingToInbox), for: message.key)
+                    summary.records.append(try await ledger.save(record.changed(to: .movingToInbox), for: message.key))
+                    movedNow.insert(message.key)
                 } else if record != decided {
                     summary.records.append(record)
                 }
@@ -97,7 +99,7 @@ public struct JunkReview: Sendable {
             }
         }
         do {
-            let finished = try await finishMoves()
+            let finished = try await confirmMoves(movedNow: movedNow)
             summary.records += finished.records
             summary.failures += finished.failures
         } catch {
@@ -111,45 +113,66 @@ public struct JunkReview: Sendable {
         let known = try await ledger.records()
         var rejected: [DecisionRecord] = []
         for message in messages {
-            guard let record = known[message.key.description], record.action == .moveToInbox else { continue }
+            guard let record = known[message.key.description], [.movingToInbox, .moveToInbox].contains(record.action) else { continue }
             rejected.append(try await ledger.save(record.changed(to: .keepInJunk), for: message.key))
         }
         return rejected
     }
 
-    /// Makes sure that moved messages stay in the Inbox, including those an interrupted run left behind.
+    /// Makes sure that moved messages stay in the Inbox.
     ///
     /// Mail takes a message out of Gmail's Junk by copying it to the archive and labelling the copy as Inbox.
     /// Gmail accepts the label but ignores it, so at the next sync the message is in neither Junk nor the Inbox.
     /// By then Mail knows the copy, and moving it from the archive works.
-    private func finishMoves() async throws -> (records: [DecisionRecord], failures: [String]) {
-        var finished: [DecisionRecord] = []
+    ///
+    /// Mail does not tell when it has synced, so a move that looks fine right away is confirmed only by the next run.
+    private func confirmMoves(
+        movedNow: Set<JunkMessage.Key>
+    ) async throws -> (records: [DecisionRecord], failures: [String]) {
+        var moves = try await ledger.unconfirmedMoves()
+        guard !moves.isEmpty else { return ([], []) }
+        var confirmed: [DecisionRecord] = []
         var failures: [String] = []
-        for isRetry in [false, true] {
-            let moves = try await ledger.unfinishedMoves()
-            guard !moves.isEmpty else { break }
-            try await mailbox.sync()
 
-            let inJunk = Set(try await mailbox.messages().map(\.key))
-            var inboxes: [String: Set<String>] = [:]
-            for (key, record) in moves {
-                if inboxes[key.account] == nil { inboxes[key.account] = try await mailbox.inboxMessageIDs(account: key.account) }
-                let isInInbox = inboxes[key.account]?.contains(key.messageID) == true
-                if !isInInbox, isRetry {
-                    // Still in Junk, it is a suggestion again, so that it does not look like a message the user put back.
-                    if inJunk.contains(key) { try await ledger.save(record.changed(to: .suggestInbox), for: key) }
-                    failures.append("The message did not reach the Inbox: \(record.subject)")
-                    continue
-                }
-                if !isInInbox {
-                    if inJunk.contains(key) { continue }
-                    if try await mailbox.moveFromArchiveToInbox(account: key.account, messageID: key.messageID) { continue }
-                    // In none of the three: the user has already dealt with it.
-                }
-                finished.append(try await ledger.save(record.changed(to: .moveToInbox), for: key))
+        try await mailbox.sync()
+        let inJunk = Set(try await mailbox.messages().map(\.key))
+        var inInbox = try await inboxKeys(of: moves.map(\.key))
+        var repaired: Set<JunkMessage.Key> = []
+        for (key, record) in moves {
+            if inJunk.contains(key) {
+                // It came back within this run: the server refused the move, which says nothing about its sender.
+                try await ledger.save(record.changed(to: .suggestInbox), for: key)
+                failures.append("The message did not leave Junk: \(record.subject)")
+            } else if !inInbox.contains(key),
+                      try await mailbox.moveFromArchiveToInbox(account: key.account, messageID: key.messageID) {
+                repaired.insert(key)
+            } else if !movedNow.contains(key) {
+                // In the Inbox, or in none of the three because the user has already dealt with it.
+                confirmed.append(try await ledger.save(record.changed(to: .moveToInbox), for: key))
             }
         }
-        return (finished, failures)
+
+        guard !repaired.isEmpty else { return (confirmed, failures) }
+        try await mailbox.sync()
+        moves.removeAll { !repaired.contains($0.key) }
+        inInbox = try await inboxKeys(of: moves.map(\.key))
+        for (key, record) in moves {
+            if inInbox.contains(key) {
+                confirmed.append(try await ledger.save(record.changed(to: .moveToInbox), for: key))
+            } else {
+                failures.append("The message did not reach the Inbox: \(record.subject)")
+            }
+        }
+        return (confirmed, failures)
+    }
+
+    private func inboxKeys(of keys: [JunkMessage.Key]) async throws -> Set<JunkMessage.Key> {
+        var found: Set<JunkMessage.Key> = []
+        for (account, keys) in Dictionary(grouping: keys, by: \.account) {
+            let messageIDs = try await mailbox.inboxMessageIDs(account: account)
+            found.formUnion(keys.filter { messageIDs.contains($0.messageID) })
+        }
+        return found
     }
 
     private func judge(_ message: JunkMessage) async throws -> DecisionRecord {

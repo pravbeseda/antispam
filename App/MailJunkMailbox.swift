@@ -52,12 +52,14 @@ struct MailJunkMailbox: JunkMailbox {
             set accountID to id of account of mailbox of theMessage
             set junk mail status of theMessage to false
             \(Self.move("theMessage", toInboxOf: "accountID"))
+            if exists \(Self.reference(to: message)) then error "Mail did not move the message"
             """)
     }
 
     func sync() async throws {
         _ = try run("check for new mail")
-        // Mail does not report the end of a check; comparing Gmail took about 20 seconds here.
+        // Mail does not report the end of a check. Comparing Gmail took about 20 seconds when measured,
+        // and the review does not rely on it: it looks again in its next run.
         try await Task.sleep(for: .seconds(60))
     }
 
