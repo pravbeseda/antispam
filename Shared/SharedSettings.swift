@@ -4,6 +4,7 @@ import Foundation
 /// Settings shared by the app and the Mail extension through their App Group.
 struct SharedSettings {
     private static let thresholdKey = "threshold"
+    private static let movesGoodMailFromJunkKey = "movesGoodMailFromJunk"
     // Not in the keychain: Mail fetches while the screen is locked, when keychain items are unavailable,
     // and keychain sharing needs a provisioning profile that expires every 7 days under a Personal Team.
     private static let apiKeyKey = "jevAPIKey"
@@ -11,6 +12,10 @@ struct SharedSettings {
     private static let extensionCheckDateKey = "extensionCheckDate"
 
     let decisionLogURL: URL
+    // Separate from the extension's log: two processes rewriting one file would lose records.
+    let junkLogURL: URL
+    let judgedMessagesURL: URL
+    let rejectedSendersURL: URL
     private let defaults: UserDefaults
 
     init?(bundle: Bundle = .main) {
@@ -19,12 +24,20 @@ struct SharedSettings {
               let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID)
         else { return nil }
         decisionLogURL = container.appending(path: "decisions.json")
+        junkLogURL = container.appending(path: "junk-decisions.json")
+        judgedMessagesURL = container.appending(path: "judged-messages.json")
+        rejectedSendersURL = container.appending(path: "rejected-senders.json")
         self.defaults = defaults
     }
 
     var threshold: Double {
         get { defaults.object(forKey: Self.thresholdKey) as? Double ?? SpamPolicy.defaultThreshold }
         nonmutating set { defaults.set(newValue, forKey: Self.thresholdKey) }
+    }
+
+    var movesGoodMailFromJunk: Bool {
+        get { defaults.bool(forKey: Self.movesGoodMailFromJunkKey) }
+        nonmutating set { defaults.set(newValue, forKey: Self.movesGoodMailFromJunkKey) }
     }
 
     var apiKey: String? {

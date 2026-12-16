@@ -29,4 +29,12 @@ import Testing
         }
         #expect(await log.records().map(\.subject) == ["three", "two"])
     }
+
+    @Test func readsRecordsWrittenBeforeMessageIDsWereKept() async throws {
+        let old = #"[{"id":"93E6C141-ABC1-4622-81FC-A805F5BD1175","date":"2026-12-01T10:00:00Z","from":"a","subject":"s","outcome":{"failed":{"reason":"x"}}}]"#
+        try Data(old.utf8).write(to: fileURL)
+        let records = await DecisionLog(fileURL: fileURL).records()
+        #expect(records.map(\.subject) == ["s"])
+        #expect(records.first?.messageID == nil)
+    }
 }

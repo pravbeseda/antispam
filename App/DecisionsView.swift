@@ -2,13 +2,27 @@ import AntispamCore
 import SwiftUI
 
 struct DecisionsView: View {
-    let log: DecisionLog
+    private enum Source: String, CaseIterable {
+        case newMail = "New mail"
+        case junk = "Junk review"
+    }
 
+    let settings: SharedSettings
+
+    @State private var source = Source.newMail
     @State private var records: [DecisionRecord] = []
 
     var body: some View {
         VStack(alignment: .leading) {
-            Text("Recent decisions").font(.headline)
+            HStack {
+                Text("Recent decisions").font(.headline)
+                Picker("Recent decisions", selection: $source) {
+                    ForEach(Source.allCases, id: \.self) { Text($0.rawValue) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+            }
             Table(records) {
                 TableColumn("Time") { Text($0.date, format: .dateTime.day().month().hour().minute()).foregroundStyle(Self.tint($0.outcome)) }
                     .width(110)
@@ -18,8 +32,9 @@ struct DecisionsView: View {
             }
         }
         .padding()
-        .task {
-            // The Mail extension appends to the log in the background; poll to show new rows.
+        .task(id: source) {
+            let log = DecisionLog(fileURL: source == .newMail ? settings.decisionLogURL : settings.junkLogURL)
+            // The Mail extension and the junk review append to the logs in the background; poll to show new rows.
             while !Task.isCancelled {
                 records = await log.records()
                 try? await Task.sleep(for: .seconds(5))
@@ -33,6 +48,7 @@ struct DecisionsView: View {
         case .classified(_, .moveToJunk): .purple
         case .classified(_, .highlight): .yellow
         case .classified(_, .flagPromo): .blue
+        case .classified(_, .moveToInbox), .classified(_, .suggestInbox): .green
         case .classified(_, .none): .primary
         }
     }

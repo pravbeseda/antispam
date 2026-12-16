@@ -30,31 +30,42 @@ ditto .build/xcode/Build/Products/Release/Antispam.app "$installed"
 "$lsregister" -f "$installed"
 pluginkit -a "$installed/Contents/PlugIns/AntispamMailExtension.appex"
 
-# Watchdog: runs doctor.sh every 30 minutes and posts a notification when filtering is broken.
-support=~/Library/Application\ Support/Antispam
-agent=~/Library/LaunchAgents/com.kalugaman.antispam.watchdog.plist
-mkdir -p "$support" ~/Library/Logs/Antispam
-cp scripts/doctor.sh "$support/doctor.sh"
-cat > "$agent" <<PLIST
+# Runs a command every 30 minutes; its output goes to ~/Library/Logs/Antispam/<name>.log.
+install_agent() {
+  local name=$1 label=com.kalugaman.antispam.$1
+  shift
+  local plist=~/Library/LaunchAgents/$label.plist arguments= argument
+  for argument; do arguments+="<string>$argument</string>"; done
+  cat > "$plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>com.kalugaman.antispam.watchdog</string>
+  <key>Label</key><string>$label</string>
   <key>ProgramArguments</key>
-  <array><string>/bin/zsh</string><string>$support/doctor.sh</string><string>--notify</string></array>
+  <array>$arguments</array>
   <key>StartInterval</key><integer>1800</integer>
   <key>RunAtLoad</key><true/>
-  <key>StandardOutPath</key><string>$HOME/Library/Logs/Antispam/watchdog.log</string>
-  <key>StandardErrorPath</key><string>$HOME/Library/Logs/Antispam/watchdog.log</string>
+  <key>StandardOutPath</key><string>$HOME/Library/Logs/Antispam/$name.log</string>
+  <key>StandardErrorPath</key><string>$HOME/Library/Logs/Antispam/$name.log</string>
 </dict>
 </plist>
 PLIST
-launchctl bootout gui/$UID/com.kalugaman.antispam.watchdog 2>/dev/null || true
-launchctl bootstrap gui/$UID "$agent"
+  launchctl bootout gui/$UID/$label 2>/dev/null || true
+  launchctl bootstrap gui/$UID "$plist"
+}
+
+support=~/Library/Application\ Support/Antispam
+mkdir -p "$support" ~/Library/Logs/Antispam
+cp scripts/doctor.sh "$support/doctor.sh"
+# Watchdog: posts a notification when filtering is broken.
+install_agent watchdog /bin/zsh "$support/doctor.sh" --notify
 
 # The first launch re-registers the extension under a new ID; Mail must start after that, not before.
 open -g "$installed"
 sleep 3
+
+# Looks for good mail in Junk.
+install_agent junk-review "$installed/Contents/MacOS/Antispam" --review-junk
 
 echo "Installed $installed v$version. Quit and reopen Mail now to load the new extension."

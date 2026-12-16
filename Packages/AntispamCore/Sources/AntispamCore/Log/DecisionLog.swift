@@ -10,13 +10,16 @@ public struct DecisionRecord: Codable, Sendable, Equatable, Identifiable {
     public let date: Date
     public let from: String
     public let subject: String
+    /// Absent in records written before it was kept and for mail without the header.
+    public let messageID: String?
     public let outcome: Outcome
 
-    public init(date: Date = .now, from: String, subject: String, outcome: Outcome) {
+    public init(date: Date = .now, from: String, subject: String, messageID: String? = nil, outcome: Outcome) {
         id = UUID()
         self.date = date
         self.from = from
         self.subject = subject
+        self.messageID = messageID
         self.outcome = outcome
     }
 }

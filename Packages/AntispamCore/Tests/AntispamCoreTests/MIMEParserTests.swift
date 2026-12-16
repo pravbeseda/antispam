@@ -372,6 +372,12 @@ private func parse(_ lines: [String], encoding: String.Encoding = .utf8) -> Pars
         #expect(message.linkDomains == ["shop.example.com", "t.example", "news.example"])
     }
 
+    @Test func messageIDHasNoBrackets() {
+        #expect(parse(["Message-Id: <abc@example.com>", "", ""]).messageID == "abc@example.com")
+        #expect(parse(["Message-ID: <>", "", ""]).messageID == nil)
+        #expect(parse(["Subject: Hi", "", ""]).messageID == nil)
+    }
+
     @Test func lfLineEndingsAreAccepted() {
         let message = MIMEParser.parse(Data("Subject: Hi\n\nBody line\n".utf8))
         #expect(message.values(of: "Subject") == ["Hi"])

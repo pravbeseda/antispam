@@ -1,5 +1,7 @@
 public enum SpamAction: String, Codable, Sendable {
     case moveToJunk, highlight, flagPromo, none
+    /// Only for mail found in Junk; a suggestion is what the review would move once moving is turned on.
+    case moveToInbox, suggestInbox
 }
 
 public struct SpamPolicy: Sendable {
@@ -17,5 +19,10 @@ public struct SpamPolicy: Sendable {
         case .promo: classification.confidence >= threshold ? .flagPromo : .none
         case .legit: .none
         }
+    }
+
+    /// Whether mail found in Junk belongs in the Inbox.
+    public func isGood(_ classification: Classification) -> Bool {
+        classification.category == .legit && classification.confidence >= threshold
     }
 }
