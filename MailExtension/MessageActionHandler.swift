@@ -8,6 +8,7 @@ final class MessageActionHandler: NSObject, MEMessageActionHandler, Sendable {
 
     private let logger = Logger(subsystem: "com.kalugaman.antispam", category: "actions")
     private let decisionLog = SharedSettings().map { DecisionLog(fileURL: $0.decisionLogURL) }
+    private let seenMessages = SharedSettings().map { StoredStrings(fileURL: $0.seenMessagesURL) }
 
     func decideAction(for message: MEMessage) async -> MEMessageActionDecision? {
         guard let data = message.rawData else { return .invokeAgainWithBody }
@@ -38,9 +39,10 @@ final class MessageActionHandler: NSObject, MEMessageActionHandler, Sendable {
             logger.error("Left untouched: \(reason, privacy: .public) | \(from, privacy: .public) | \(subject, privacy: .public) | v\(Self.version, privacy: .public)")
         }
         do {
-            try await decisionLog?.append(DecisionRecord(from: from, subject: subject, messageID: messageID, outcome: outcome))
+            try await decisionLog?.append(DecisionRecord(from: from, subject: subject, outcome: outcome))
+            if let messageID { try await seenMessages?.add(messageID) }
         } catch {
-            logger.error("Could not write the decision log: \(String(describing: error), privacy: .public)")
+            logger.error("Could not record the decision: \(String(describing: error), privacy: .public)")
         }
     }
 
@@ -50,7 +52,7 @@ final class MessageActionHandler: NSObject, MEMessageActionHandler, Sendable {
         case .moveToJunk: return .action(.moveToJunk)
         case .highlight: return .actions([.setBackgroundColor(.yellow), .flag(.gray)])
         case .flagPromo: return .action(.flag(.purple))
-        case .moveToInbox, .suggestInbox, .none: return nil
+        case .moveToInbox, .suggestInbox, .keepInJunk, .none: return nil
         }
     }
 }

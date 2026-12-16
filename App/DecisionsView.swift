@@ -33,10 +33,12 @@ struct DecisionsView: View {
         }
         .padding()
         .task(id: source) {
-            let log = DecisionLog(fileURL: source == .newMail ? settings.decisionLogURL : settings.junkLogURL)
-            // The Mail extension and the junk review append to the logs in the background; poll to show new rows.
+            // The Mail extension and the junk review record decisions in the background; poll to show new rows.
             while !Task.isCancelled {
-                records = await log.records()
+                records = switch source {
+                case .newMail: await DecisionLog(fileURL: settings.decisionLogURL).records()
+                case .junk: (try? await JunkLedger(fileURL: settings.junkLedgerURL).newestFirst()) ?? []
+                }
                 try? await Task.sleep(for: .seconds(5))
             }
         }
@@ -49,7 +51,7 @@ struct DecisionsView: View {
         case .classified(_, .highlight): .yellow
         case .classified(_, .flagPromo): .blue
         case .classified(_, .moveToInbox), .classified(_, .suggestInbox): .green
-        case .classified(_, .none): .primary
+        case .classified(_, .keepInJunk), .classified(_, .none): .primary
         }
     }
 

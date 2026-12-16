@@ -2,12 +2,19 @@ import Foundation
 
 public struct JunkMessage: Sendable, Equatable {
     public let id: Int
+    public let account: String
     public let messageID: String
+    public let sender: String
 
-    public init(id: Int, messageID: String) {
+    public init(id: Int, account: String, messageID: String, sender: String) {
         self.id = id
+        self.account = account
         self.messageID = messageID
+        self.sender = sender
     }
+
+    /// Mail's own ID changes when a message moves, and a message sent to two accounts has one Message-ID.
+    var key: String { "\(account) \(messageID)" }
 }
 
 public protocol JunkMailbox: Sendable {
@@ -18,111 +25,99 @@ public protocol JunkMailbox: Sendable {
 
 /// Looks for good mail that a server or Mail's own filter put into Junk.
 public struct JunkReview: Sendable {
-    public struct Summary: Sendable, Equatable {
+    public struct Summary: Sendable {
         public var records: [DecisionRecord] = []
-        public var newlyRejected: [String] = []
         public var failures: [String] = []
     }
 
     private let mailbox: any JunkMailbox
     private let policy: SpamPolicy
-    private let log: DecisionLog
-    private let newMailLog: DecisionLog
-    private let judged: StoredStrings
-    private let rejectedSenders: StoredStrings
+    private let ledger: JunkLedger
+    private let seenOnArrival: StoredStrings
     private let classify: @Sendable (ParsedMessage) async throws -> Classification
 
     public init(
-        mailbox: any JunkMailbox, policy: SpamPolicy, log: DecisionLog, newMailLog: DecisionLog,
-        judged: StoredStrings, rejectedSenders: StoredStrings,
+        mailbox: any JunkMailbox, policy: SpamPolicy, ledger: JunkLedger, seenOnArrival: StoredStrings,
         classify: @escaping @Sendable (ParsedMessage) async throws -> Classification
     ) {
         self.mailbox = mailbox
         self.policy = policy
-        self.log = log
-        self.newMailLog = newMailLog
-        self.judged = judged
-        self.rejectedSenders = rejectedSenders
+        self.ledger = ledger
+        self.seenOnArrival = seenOnArrival
         self.classify = classify
     }
 
-    /// Judges every message once. A moved message that is in Junk again was put back by the user:
-    /// it stays there, and so does all later mail from its sender.
-    /// With `moving` off, good mail is only logged as a suggestion, and moved by the first run that has it on.
+    /// Judges every message once. With `moving` off, good mail is only recorded as a suggestion,
+    /// and moved by the first run that has it on.
     public func run(moving: Bool) async throws -> Summary {
-        // The extension sees mail that arrives in Inbox: if it is in Junk now, the user or the extension put it there.
-        try await judged.add(newMailLog.records().compactMap(\.messageID))
-        let judgedIDs = Set(try await judged.values())
-        let history = await newestRecords()
         // Without a Message-ID there is no telling whether the message was already judged.
         let messages = try await mailbox.messages().filter { !$0.messageID.isEmpty }
-
         var summary = Summary()
-        let putBack = messages.compactMap { history[$0.messageID] }.filter { $0.action == .moveToInbox }
-        summary.newlyRejected = try await rejectedSenders.add(putBack.compactMap(\.senderAddress))
-        let rejected = Set(try await rejectedSenders.values())
+        summary.records = try await rejectPutBack(messages)
+
+        let known = try await ledger.records()
+        let rejectedSenders = Set(known.values.filter { $0.action == .keepInJunk }.compactMap(\.senderAddress))
+        // The extension sees mail that arrives in Inbox: if it is in Junk now, the user or the extension put it there.
+        let seen = try await seenOnArrival.values()
+        var moved: [(message: JunkMessage, record: DecisionRecord)] = []
 
         for message in messages {
+            if let sender = DecisionRecord.senderAddress(in: message.sender), rejectedSenders.contains(sender) { continue }
+            let decided = known[message.key]
+            if decided == nil, seen.contains(message.messageID) { continue }
             do {
-                if let record = history[message.messageID] {
-                    if moving, let moved = try await moveSuggestion(record, of: message, rejected: rejected) {
-                        summary.records.append(moved)
-                    }
-                } else if !judgedIDs.contains(message.messageID),
-                          let record = try await judge(message, moving: moving, rejected: rejected) {
-                    summary.records.append(record)
+                var record = if let decided { decided } else { try await judge(message) }
+                if moving, shouldMove(record) {
+                    try await mailbox.moveToInbox(message)
+                    record = try await ledger.save(record.changed(to: .moveToInbox), for: message)
+                    moved.append((message, record))
                 }
+                if record != decided { summary.records.append(record) }
             } catch {
                 summary.failures.append(String(describing: error))
             }
         }
+        summary.failures += try await undoUnfinished(moved)
         return summary
     }
 
-    /// Returns nil for mail from a rejected sender, which is not worth a request to Jev.
-    private func judge(_ message: JunkMessage, moving: Bool, rejected: Set<String>) async throws -> DecisionRecord? {
-        let parsed = MIMEParser.parse(try await mailbox.source(of: message))
-        let from = parsed.values(of: "From").first ?? ""
-        if let sender = DecisionRecord.senderAddress(in: from), rejected.contains(sender) {
-            try await judged.add([message.messageID])
-            return nil
+    /// A moved message that is in Junk again was put back by the user: it stays there, and so does all mail from its sender.
+    private func rejectPutBack(_ messages: [JunkMessage]) async throws -> [DecisionRecord] {
+        let known = try await ledger.records()
+        var rejected: [DecisionRecord] = []
+        for message in messages {
+            guard let record = known[message.key], record.action == .moveToInbox else { continue }
+            rejected.append(try await ledger.save(record.changed(to: .keepInJunk), for: message))
         }
+        return rejected
+    }
+
+    /// A move that Mail accepted but did not carry out must not look like a message the user put back.
+    private func undoUnfinished(_ moved: [(message: JunkMessage, record: DecisionRecord)]) async throws -> [String] {
+        guard !moved.isEmpty else { return [] }
+        let inJunk = Set(try await mailbox.messages().map(\.key))
+        var failures: [String] = []
+        for (message, record) in moved where inJunk.contains(message.key) {
+            try await ledger.save(record.changed(to: .suggestInbox), for: message)
+            failures.append("Mail did not move a message to the Inbox")
+        }
+        return failures
+    }
+
+    private func judge(_ message: JunkMessage) async throws -> DecisionRecord {
+        let parsed = MIMEParser.parse(try await mailbox.source(of: message))
         let classification = try await classify(parsed)
-        let isGood = policy.isGood(classification)
-        if isGood && moving { try await mailbox.moveToInbox(message) }
-        let record = DecisionRecord(
-            from: from,
+        return try await ledger.save(DecisionRecord(
+            from: message.sender,
             subject: parsed.values(of: "Subject").first ?? "",
-            messageID: message.messageID,
-            outcome: .classified(classification, isGood ? (moving ? .moveToInbox : .suggestInbox) : .none)
-        )
-        try await judged.add([message.messageID])
-        try await log.append(record)
-        return record
+            outcome: .classified(classification, policy.isGood(classification) ? .suggestInbox : .none)
+        ), for: message)
     }
 
-    private func moveSuggestion(
-        _ suggestion: DecisionRecord, of message: JunkMessage, rejected: Set<String>
-    ) async throws -> DecisionRecord? {
-        guard case let .classified(classification, .suggestInbox) = suggestion.outcome,
-              // The threshold may have been raised after the suggestion.
-              policy.isGood(classification),
-              !(suggestion.senderAddress.map(rejected.contains) ?? false)
-        else { return nil }
-        try await mailbox.moveToInbox(message)
-        let record = DecisionRecord(
-            from: suggestion.from, subject: suggestion.subject, messageID: suggestion.messageID,
-            outcome: .classified(classification, .moveToInbox)
-        )
-        try await log.append(record)
-        return record
-    }
-
-    private func newestRecords() async -> [String: DecisionRecord] {
-        Dictionary(
-            await log.records().compactMap { record in record.messageID.map { ($0, record) } },
-            uniquingKeysWith: { newest, _ in newest }
-        )
+    private func shouldMove(_ record: DecisionRecord) -> Bool {
+        guard case let .classified(classification, .suggestInbox) = record.outcome else { return false }
+        // The threshold may have been raised after the suggestion.
+        return policy.isGood(classification)
     }
 }
 
@@ -133,10 +128,15 @@ extension DecisionRecord {
 
     var senderAddress: String? { Self.senderAddress(in: from) }
 
-    /// The address in a From header, lowercased: `"Shop" <News@shop.example>` and `news@shop.example` are one sender.
-    static func senderAddress(in from: String) -> String? {
-        let address = from.lastIndex(of: "<").map { from[from.index(after: $0)...].prefix { $0 != ">" } } ?? from[...]
+    /// The address in a sender, lowercased: `"Shop" <News@shop.example>` and `news@shop.example` are one sender.
+    static func senderAddress(in sender: String) -> String? {
+        let address = sender.lastIndex(of: "<").map { sender[sender.index(after: $0)...].prefix { $0 != ">" } } ?? sender[...]
         let trimmed = address.trimmingCharacters(in: .whitespaces).lowercased()
         return trimmed.isEmpty ? nil : trimmed
+    }
+
+    func changed(to action: SpamAction) -> DecisionRecord {
+        guard case let .classified(classification, _) = outcome else { return self }
+        return DecisionRecord(from: from, subject: subject, outcome: .classified(classification, action))
     }
 }

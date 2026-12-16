@@ -12,10 +12,9 @@ struct SharedSettings {
     private static let extensionCheckDateKey = "extensionCheckDate"
 
     let decisionLogURL: URL
-    // Separate from the extension's log: two processes rewriting one file would lose records.
-    let junkLogURL: URL
-    let judgedMessagesURL: URL
-    let rejectedSendersURL: URL
+    /// Message-IDs the extension has seen. Every file has one writer: two processes rewriting one would lose records.
+    let seenMessagesURL: URL
+    let junkLedgerURL: URL
     private let defaults: UserDefaults
 
     init?(bundle: Bundle = .main) {
@@ -24,9 +23,8 @@ struct SharedSettings {
               let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID)
         else { return nil }
         decisionLogURL = container.appending(path: "decisions.json")
-        junkLogURL = container.appending(path: "junk-decisions.json")
-        judgedMessagesURL = container.appending(path: "judged-messages.json")
-        rejectedSendersURL = container.appending(path: "rejected-senders.json")
+        seenMessagesURL = container.appending(path: "seen-messages.json")
+        junkLedgerURL = container.appending(path: "junk-ledger.json")
         self.defaults = defaults
     }
 

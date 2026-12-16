@@ -14,13 +14,28 @@ struct MailJunkMailbox: JunkMailbox {
         !NSRunningApplication.runningApplications(withBundleIdentifier: mailID).isEmpty
     }
 
+    /// Skips a local Junk: without an account its mail has no Inbox to go to.
     func messages() throws -> [JunkMessage] {
-        let result = try run("get {id, message id} of messages of junk mailbox")
-        guard let ids = result.atIndex(1), let messageIDs = result.atIndex(2), ids.numberOfItems == messageIDs.numberOfItems
-        else { throw ScriptError(description: "Unexpected list of junk messages") }
-        return (0..<ids.numberOfItems).compactMap { index in
-            guard let id = ids.atIndex(index + 1), let messageID = messageIDs.atIndex(index + 1)?.stringValue else { return nil }
-            return JunkMessage(id: Int(id.int32Value), messageID: messageID)
+        let mailboxes = try run("""
+            set found to {}
+            repeat with box in mailboxes of junk mailbox
+                set owner to account of box
+                if owner is not missing value then
+                    set end of found to {id of owner, id of messages of box, message id of messages of box, sender of messages of box}
+                end if
+            end repeat
+            return found
+            """)
+        return try mailboxes.items.flatMap { mailbox in
+            let fields = mailbox.items
+            guard fields.count == 4, let account = fields[0].stringValue, Set(fields[1...].map(\.numberOfItems)).count == 1
+            else { throw ScriptError(description: "Unexpected list of junk messages") }
+            return zip(fields[1].items, zip(fields[2].items, fields[3].items)).map { id, texts in
+                JunkMessage(
+                    id: Int(id.int32Value), account: account,
+                    messageID: texts.0.stringValue ?? "", sender: texts.1.stringValue ?? ""
+                )
+            }
         }
     }
 
@@ -58,5 +73,11 @@ struct MailJunkMailbox: JunkMailbox {
             throw ScriptError(description: error?[NSAppleScript.errorMessage] as? String ?? "Mail script failed")
         }
         return result
+    }
+}
+
+private extension NSAppleEventDescriptor {
+    var items: [NSAppleEventDescriptor] {
+        (0..<numberOfItems).compactMap { atIndex($0 + 1) }
     }
 }

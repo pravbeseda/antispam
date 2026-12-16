@@ -20,9 +20,6 @@ enum JunkReviewCommand {
                 guard case let .classified(classification, action) = record.outcome else { continue }
                 logger.notice("\(classification.category.rawValue, privacy: .public) \(classification.confidence, format: .fixed(precision: 2), privacy: .public) -> \(action.rawValue, privacy: .public) | \(record.from, privacy: .public) | \(record.subject, privacy: .public)")
             }
-            for sender in summary.newlyRejected {
-                logger.notice("Put back into Junk, so its sender stays there: \(sender, privacy: .public)")
-            }
             // The summary comes last: the watchdog reads the latest line.
             if let failure = summary.failures.first {
                 logger.error("Junk review failed: \(failure, privacy: .public) | \(summary.failures.count, privacy: .public) messages")
@@ -44,10 +41,8 @@ enum JunkReviewCommand {
         return try await JunkReview(
             mailbox: MailJunkMailbox(),
             policy: SpamPolicy(threshold: settings.threshold),
-            log: DecisionLog(fileURL: settings.junkLogURL),
-            newMailLog: DecisionLog(fileURL: settings.decisionLogURL),
-            judged: StoredStrings(fileURL: settings.judgedMessagesURL),
-            rejectedSenders: StoredStrings(fileURL: settings.rejectedSendersURL),
+            ledger: JunkLedger(fileURL: settings.junkLedgerURL),
+            seenOnArrival: StoredStrings(fileURL: settings.seenMessagesURL),
             classify: client.classify
         ).run(moving: settings.movesGoodMailFromJunk)
     }

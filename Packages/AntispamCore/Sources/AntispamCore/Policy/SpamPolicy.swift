@@ -1,7 +1,7 @@
 public enum SpamAction: String, Codable, Sendable {
     case moveToJunk, highlight, flagPromo, none
-    /// Only for mail found in Junk; a suggestion is what the review would move once moving is turned on.
-    case moveToInbox, suggestInbox
+    /// Only for mail found in Junk: `suggestInbox` waits for moving to be turned on, `keepInJunk` was put back by the user.
+    case moveToInbox, suggestInbox, keepInJunk
 }
 
 public struct SpamPolicy: Sendable {

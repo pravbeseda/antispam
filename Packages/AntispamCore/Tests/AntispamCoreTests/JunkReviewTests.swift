@@ -4,133 +4,180 @@ import Testing
 
 private actor FakeJunk: JunkMailbox {
     private(set) var junk: [JunkMessage]
-    private(set) var moved: [Int] = []
-    private(set) var read: [Int] = []
-    private let unreadable: Set<Int>
+    private(set) var moved: [JunkMessage] = []
+    private(set) var read: [JunkMessage] = []
+    private var failingMoves: Int
+    private let unreadable: Set<String>
+    private let ignoresMoves: Bool
 
-    init(_ messageIDs: [String], unreadable: Set<Int> = []) {
-        junk = messageIDs.enumerated().map { JunkMessage(id: $0.offset, messageID: $0.element) }
+    init(_ junk: [JunkMessage], unreadable: Set<String> = [], failingMoves: Int = 0, ignoresMoves: Bool = false) {
+        self.junk = junk
         self.unreadable = unreadable
+        self.failingMoves = failingMoves
+        self.ignoresMoves = ignoresMoves
     }
 
     func messages() -> [JunkMessage] { junk }
 
     func source(of message: JunkMessage) throws -> Data {
-        read.append(message.id)
-        if unreadable.contains(message.id) { throw JevError.invalidResponse }
-        // "name@shop" comes from that sender, anything else from the default one.
-        let sender = message.messageID.split(separator: "@").dropFirst().first.map { "News <Info@\($0).example>" } ?? "a@example.com"
-        return Data("From: \(sender)\nSubject: \(message.messageID)\n\nHi\n".utf8)
+        read.append(message)
+        if unreadable.contains(message.messageID) { throw JevError.invalidResponse }
+        return Data("Subject: \(message.messageID)\n\nHi\n".utf8)
     }
 
-    func moveToInbox(_ message: JunkMessage) {
-        moved.append(message.id)
-        junk.removeAll { $0 == message }
+    func moveToInbox(_ message: JunkMessage) throws {
+        if failingMoves > 0 {
+            failingMoves -= 1
+            throw JevError.invalidResponse
+        }
+        moved.append(message)
+        if !ignoresMoves { junk.removeAll { $0 == message } }
     }
 
-    func putBack(_ message: JunkMessage) { junk.append(message) }
+    func receive(_ messages: JunkMessage...) { junk.append(contentsOf: messages) }
+}
 
-    func receive(_ messages: [JunkMessage]) { junk.append(contentsOf: messages) }
+private func message(_ messageID: String, from sender: String = "Shop <News@shop.example>", account: String = "work") -> JunkMessage {
+    JunkMessage(id: 0, account: account, messageID: messageID, sender: sender)
 }
 
 @Suite struct JunkReviewTests {
-    private let directory = FileManager.default.temporaryDirectory.appending(path: "junk-review-\(UUID())")
-    private let log: DecisionLog
-    private let newMailLog: DecisionLog
-    private let judged: StoredStrings
-    private let rejectedSenders: StoredStrings
+    private let ledger: JunkLedger
+    private let seenOnArrival: StoredStrings
+    private let ledgerURL: URL
 
     init() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "junk-review-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        log = DecisionLog(fileURL: directory.appending(path: "junk.json"))
-        newMailLog = DecisionLog(fileURL: directory.appending(path: "new.json"))
-        judged = StoredStrings(fileURL: directory.appending(path: "judged.json"))
-        rejectedSenders = StoredStrings(fileURL: directory.appending(path: "senders.json"))
+        ledgerURL = directory.appending(path: "ledger.json")
+        ledger = JunkLedger(fileURL: ledgerURL)
+        seenOnArrival = StoredStrings(fileURL: directory.appending(path: "seen.json"))
     }
 
-    private func review(
-        _ mailbox: FakeJunk, _ category: SpamCategory = .legit, _ confidence: Double = 0.95, threshold: Double = 0.9
-    ) -> JunkReview {
-        JunkReview(
-            mailbox: mailbox, policy: SpamPolicy(threshold: threshold), log: log, newMailLog: newMailLog,
-            judged: judged, rejectedSenders: rejectedSenders
-        ) { _ in
-            Classification(category: category, confidence: confidence)
-        }
+    @discardableResult
+    private func run(
+        _ mailbox: FakeJunk, moving: Bool = true, threshold: Double = 0.9,
+        _ category: SpamCategory = .legit, _ confidence: Double = 0.95
+    ) async throws -> JunkReview.Summary {
+        try await JunkReview(
+            mailbox: mailbox, policy: SpamPolicy(threshold: threshold), ledger: ledger, seenOnArrival: seenOnArrival
+        ) { _ in Classification(category: category, confidence: confidence) }.run(moving: moving)
+    }
+
+    private func actions() async throws -> [SpamAction?] {
+        try await JunkLedger(fileURL: ledgerURL).newestFirst().map(\.action)
     }
 
     @Test func movesConfidentLegitMail() async throws {
-        let mailbox = FakeJunk(["one"])
-        let summary = try await review(mailbox).run(moving: true)
+        let mailbox = FakeJunk([message("one")])
+        let summary = try await run(mailbox)
 
-        #expect(await mailbox.moved == [0])
-        let record = try #require(summary.records.first)
+        #expect(await mailbox.moved.map(\.messageID) == ["one"])
         #expect(summary.failures.isEmpty)
-        #expect(await log.records().map(\.id) == [record.id])
-        #expect(record.messageID == "one")
+        let record = try #require(summary.records.first)
+        #expect(record.from == "Shop <News@shop.example>")
         #expect(record.subject == "one")
         #expect(record.outcome == .classified(Classification(category: .legit, confidence: 0.95), .moveToInbox))
+        #expect(try await actions() == [.moveToInbox])
     }
 
     @Test(arguments: [(SpamCategory.legit, 0.89), (.promo, 0.99), (.spam, 0.5), (.phishing, 0.5)])
     func leavesEverythingElseInJunk(category: SpamCategory, confidence: Double) async throws {
-        let mailbox = FakeJunk(["one"])
-        _ = try await review(mailbox, category, confidence).run(moving: true)
+        let mailbox = FakeJunk([message("one")])
+        try await run(mailbox, category, confidence)
 
         #expect(await mailbox.moved.isEmpty)
-        #expect(await log.records().map(\.outcome) == [.classified(Classification(category: category, confidence: confidence), .none)])
+        #expect(try await actions() == [SpamAction.none])
     }
 
     @Test func onlySuggestsUntilMovingIsOnThenMovesWithoutJudgingAgain() async throws {
-        let mailbox = FakeJunk(["one"])
-        _ = try await review(mailbox).run(moving: false)
+        // More messages than the decisions table of the extension keeps.
+        let mailbox = FakeJunk((0..<250).map { message("\($0)") })
+        try await run(mailbox, moving: false)
         #expect(await mailbox.moved.isEmpty)
-        #expect(await log.records().map(\.outcome) == [.classified(Classification(category: .legit, confidence: 0.95), .suggestInbox)])
+        #expect(try await actions() == Array(repeating: .suggestInbox, count: 250))
 
-        _ = try await review(mailbox, .spam).run(moving: true)
-        #expect(await mailbox.moved == [0])
-        #expect(await mailbox.read == [0])
+        try await run(mailbox, .spam)
+        #expect(await mailbox.moved.count == 250)
+        #expect(await mailbox.read.count == 250)
     }
 
     @Test func aSuggestionBelowARaisedThresholdStays() async throws {
-        let mailbox = FakeJunk(["one"])
-        _ = try await review(mailbox).run(moving: false)
-        _ = try await review(mailbox, threshold: 0.97).run(moving: true)
+        let mailbox = FakeJunk([message("one")])
+        try await run(mailbox, moving: false)
+        try await run(mailbox, threshold: 0.97)
 
         #expect(await mailbox.moved.isEmpty)
     }
 
-    @Test func doesNotMoveAgainWhatTheUserPutBack() async throws {
-        let mailbox = FakeJunk(["one"])
-        _ = try await review(mailbox).run(moving: false)
-        _ = try await review(mailbox).run(moving: true)
-        await mailbox.putBack(JunkMessage(id: 7, messageID: "one"))
-        _ = try await review(mailbox).run(moving: true)
-
-        #expect(await mailbox.moved == [0])
-    }
-
     @Test func puttingAMessageBackKeepsItsSenderInJunk() async throws {
-        let mailbox = FakeJunk(["one@shop"])
-        _ = try await review(mailbox).run(moving: true)
-        await mailbox.putBack(JunkMessage(id: 1, messageID: "one@shop"))
-        await mailbox.receive([JunkMessage(id: 2, messageID: "two@shop"), JunkMessage(id: 3, messageID: "one@bank")])
-        let summary = try await review(mailbox).run(moving: true)
+        let mailbox = FakeJunk([message("one")])
+        try await run(mailbox)
+        await mailbox.receive(message("suggested"))
+        try await run(mailbox, moving: false)
 
-        #expect(await mailbox.moved == [0, 3])
-        #expect(summary.newlyRejected == ["info@shop.example"])
-        #expect(try await review(mailbox).run(moving: true).newlyRejected.isEmpty)
+        await mailbox.receive(message("one"), message("new", from: "news@SHOP.example"), message("bank", from: "bank@example.com"))
+        let summary = try await run(mailbox)
+        try await run(mailbox)
+
+        #expect(await mailbox.moved.map(\.messageID) == ["one", "bank"])
+        #expect(await mailbox.read.map(\.messageID) == ["one", "suggested", "bank"])
+        #expect(summary.records.map(\.action) == [.keepInJunk, .moveToInbox])
     }
 
-    @Test func aPendingSuggestionFromARejectedSenderStays() async throws {
-        let mailbox = FakeJunk(["one@shop"])
-        _ = try await review(mailbox).run(moving: true)
-        await mailbox.receive([JunkMessage(id: 2, messageID: "two@shop")])
-        _ = try await review(mailbox).run(moving: false)
-        await mailbox.putBack(JunkMessage(id: 1, messageID: "one@shop"))
-        _ = try await review(mailbox).run(moving: true)
+    @Test func aCopyInAnotherAccountIsNotAPutBackMessage() async throws {
+        let mailbox = FakeJunk([message("one", account: "work")])
+        try await run(mailbox)
+        await mailbox.receive(message("one", account: "home"))
+        try await run(mailbox)
 
-        #expect(await mailbox.moved == [0])
+        #expect(await mailbox.moved.map(\.account) == ["work", "home"])
+    }
+
+    @Test func aFailedMoveIsRetriedWithoutJudgingAgain() async throws {
+        let mailbox = FakeJunk([message("one")], failingMoves: 1)
+        #expect(try await run(mailbox).failures.count == 1)
+        #expect(try await run(mailbox).failures.isEmpty)
+
+        #expect(await mailbox.moved.count == 1)
+        #expect(await mailbox.read.count == 1)
+    }
+
+    @Test func aMoveThatMailDidNotCarryOutDoesNotRejectTheSender() async throws {
+        let mailbox = FakeJunk([message("one")], ignoresMoves: true)
+        for _ in 1...2 {
+            #expect(try await run(mailbox).failures.count == 1)
+            #expect(try await actions() == [.suggestInbox])
+        }
+    }
+
+    @Test func skipsMailSeenOnArrival() async throws {
+        try await seenOnArrival.add("one")
+        let mailbox = FakeJunk([message("one")])
+        try await run(mailbox)
+
+        #expect(await mailbox.read.isEmpty)
+    }
+
+    @Test func anUnreadableMessageIsReportedAndRetried() async throws {
+        let mailbox = FakeJunk([message("one"), message("two")], unreadable: ["one"])
+        for _ in 1...2 {
+            #expect(try await run(mailbox, .spam).failures.count == 1)
+        }
+        #expect(await mailbox.read.map(\.messageID) == ["one", "two", "one"])
+    }
+
+    @Test func ignoresMailWithoutMessageID() async throws {
+        let mailbox = FakeJunk([message("")])
+        try await run(mailbox)
+        #expect(await mailbox.read.isEmpty)
+    }
+
+    @Test func aDamagedLedgerStopsTheReview() async throws {
+        try Data("[".utf8).write(to: ledgerURL)
+        let mailbox = FakeJunk([message("one")])
+        await #expect(throws: (any Error).self) { try await run(mailbox) }
+        #expect(await mailbox.moved.isEmpty)
     }
 
     @Test(arguments: [
@@ -139,42 +186,7 @@ private actor FakeJunk: JunkMailbox {
         (" plain@example.com ", "plain@example.com"),
         ("", nil),
     ] as [(String, String?)])
-    func senderAddress(from: String, expected: String?) {
-        #expect(DecisionRecord(from: from, subject: "", outcome: .failed(reason: "")).senderAddress == expected)
-    }
-
-    @Test func skipsMailSeenOnArrivalEvenAfterItLeavesThatLog() async throws {
-        try await newMailLog.append(DecisionRecord(from: "a", subject: "s", messageID: "one", outcome: .failed(reason: "test")))
-        try await newMailLog.append(DecisionRecord(
-            from: "a", subject: "s", messageID: "two", outcome: .classified(Classification(category: .legit, confidence: 1), .none)
-        ))
-        let mailbox = FakeJunk(["one", "two"])
-        _ = try await review(mailbox).run(moving: true)
-        #expect(await mailbox.read.isEmpty)
-
-        try FileManager.default.removeItem(at: directory.appending(path: "new.json"))
-        _ = try await review(mailbox).run(moving: true)
-        #expect(await mailbox.read.isEmpty)
-    }
-
-    @Test func aFailedMessageIsReportedAndRetried() async throws {
-        let mailbox = FakeJunk(["one", "two"], unreadable: [0])
-        for _ in 1...2 {
-            let summary = try await review(mailbox, .spam).run(moving: true)
-            #expect(summary.failures.count == 1)
-        }
-        #expect(await mailbox.read == [0, 1, 0])
-    }
-
-    @Test func ignoresMailWithoutMessageID() async throws {
-        let mailbox = FakeJunk([""])
-        _ = try await review(mailbox).run(moving: true)
-        #expect(await mailbox.read.isEmpty)
-    }
-
-    @Test func storedStringsKeepTheNewest() async throws {
-        let url = directory.appending(path: "limited.json")
-        try await StoredStrings(fileURL: url, limit: 2).add(["one", "two", "three", "three"])
-        #expect(try await StoredStrings(fileURL: url).values() == ["two", "three"])
+    func senderAddress(sender: String, expected: String?) {
+        #expect(DecisionRecord(from: sender, subject: "", outcome: .failed(reason: "")).senderAddress == expected)
     }
 }

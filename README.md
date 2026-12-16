@@ -50,7 +50,7 @@ log show --last 1h --predicate 'subsystem == "com.kalugaman.antispam"'
 The review only lists what it would move until **Move good mail from Junk to Inbox** is turned on in the app. The list is under **Junk review** in the decisions table, as `suggestInbox`; turning the option on moves those messages at the next run.
 
 - Every message is judged once.
-- Put a moved message back into Junk and it stays there, together with all later mail from its sender. To forget the rejected senders, delete `rejected-senders.json` from the App Group container (`~/Library/Group Containers/<team id>.com.kalugaman.antispam/`).
+- Put a moved message back into Junk and it stays there, together with all other mail from its sender; the table shows it as `keepInJunk`. To start over, delete `junk-ledger.json` from the App Group container (`~/Library/Group Containers/<team id>.com.kalugaman.antispam/`): all of Junk is judged again and the rejected senders are forgotten.
 - Mail that the extension already saw on arrival is skipped: if it is in Junk now, you or the extension put it there.
 - `promo` and anything below the threshold stays in Junk.
 
