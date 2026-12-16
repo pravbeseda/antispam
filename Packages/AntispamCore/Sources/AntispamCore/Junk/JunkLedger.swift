@@ -18,10 +18,17 @@ public actor JunkLedger {
         return try JSONDecoder().decode([String: DecisionRecord].self, from: Data(contentsOf: fileURL))
     }
 
+    func unfinishedMoves() throws -> [(key: JunkMessage.Key, record: DecisionRecord)] {
+        try records().compactMap { key, record in
+            guard record.action == .movingToInbox, let key = JunkMessage.Key(key) else { return nil }
+            return (key, record)
+        }
+    }
+
     @discardableResult
-    func save(_ record: DecisionRecord, for message: JunkMessage) throws -> DecisionRecord {
+    func save(_ record: DecisionRecord, for key: JunkMessage.Key) throws -> DecisionRecord {
         var all = try records()
-        all[message.key] = record
+        all[key.description] = record
         try JSONEncoder().encode(all).write(to: fileURL, options: .atomic)
         return record
     }

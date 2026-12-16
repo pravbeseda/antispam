@@ -2,19 +2,36 @@ import Foundation
 import Testing
 @testable import AntispamCore
 
-private actor FakeJunk: JunkMailbox {
+private actor FakeMail: JunkMailbox {
+    enum Move {
+        case stays
+        /// Gmail ignores the Inbox label of a fresh copy: it is gone from the Inbox after the next sync.
+        case fallsIntoArchive
+        case ignored
+    }
+
     private(set) var junk: [JunkMessage]
+    private(set) var inbox: [JunkMessage] = []
+    private(set) var archive: [JunkMessage] = []
     private(set) var moved: [JunkMessage] = []
     private(set) var read: [JunkMessage] = []
+    private(set) var syncs = 0
     private var failingMoves: Int
+    private var failingSyncs: Int
+    private var failingArchiveMoves: Int
     private let unreadable: Set<String>
-    private let ignoresMoves: Bool
+    private let move: Move
 
-    init(_ junk: [JunkMessage], unreadable: Set<String> = [], failingMoves: Int = 0, ignoresMoves: Bool = false) {
+    init(
+        _ junk: [JunkMessage], move: Move = .stays, unreadable: Set<String> = [],
+        failingMoves: Int = 0, failingSyncs: Int = 0, failingArchiveMoves: Int = 0
+    ) {
         self.junk = junk
+        self.move = move
         self.unreadable = unreadable
         self.failingMoves = failingMoves
-        self.ignoresMoves = ignoresMoves
+        self.failingSyncs = failingSyncs
+        self.failingArchiveMoves = failingArchiveMoves
     }
 
     func messages() -> [JunkMessage] { junk }
@@ -31,10 +48,36 @@ private actor FakeJunk: JunkMailbox {
             throw JevError.invalidResponse
         }
         moved.append(message)
-        if !ignoresMoves { junk.removeAll { $0 == message } }
+        guard move != .ignored else { return }
+        junk.removeAll { $0 == message }
+        if move == .stays { inbox.append(message) } else { archive.append(message) }
+    }
+
+    func sync() throws {
+        syncs += 1
+        if failingSyncs > 0 {
+            failingSyncs -= 1
+            throw JevError.invalidResponse
+        }
+    }
+
+    func inboxMessageIDs(account: String) -> Set<String> {
+        Set(inbox.filter { $0.account == account }.map(\.messageID))
+    }
+
+    func moveFromArchiveToInbox(account: String, messageID: String) -> Bool {
+        guard let index = archive.firstIndex(where: { $0.account == account && $0.messageID == messageID }) else { return false }
+        if failingArchiveMoves > 0 {
+            failingArchiveMoves -= 1
+        } else {
+            inbox.append(archive.remove(at: index))
+        }
+        return true
     }
 
     func receive(_ messages: JunkMessage...) { junk.append(contentsOf: messages) }
+
+    func emptyArchive() { archive = [] }
 }
 
 private func message(_ messageID: String, from sender: String = "Shop <News@shop.example>", account: String = "work") -> JunkMessage {
@@ -56,7 +99,7 @@ private func message(_ messageID: String, from sender: String = "Shop <News@shop
 
     @discardableResult
     private func run(
-        _ mailbox: FakeJunk, moving: Bool = true, threshold: Double = 0.9,
+        _ mailbox: FakeMail, moving: Bool = true, threshold: Double = 0.9,
         _ category: SpamCategory = .legit, _ confidence: Double = 0.95
     ) async throws -> JunkReview.Summary {
         try await JunkReview(
@@ -69,7 +112,7 @@ private func message(_ messageID: String, from sender: String = "Shop <News@shop
     }
 
     @Test func movesConfidentLegitMail() async throws {
-        let mailbox = FakeJunk([message("one")])
+        let mailbox = FakeMail([message("one")])
         let summary = try await run(mailbox)
 
         #expect(await mailbox.moved.map(\.messageID) == ["one"])
@@ -83,7 +126,7 @@ private func message(_ messageID: String, from sender: String = "Shop <News@shop
 
     @Test(arguments: [(SpamCategory.legit, 0.89), (.promo, 0.99), (.spam, 0.5), (.phishing, 0.5)])
     func leavesEverythingElseInJunk(category: SpamCategory, confidence: Double) async throws {
-        let mailbox = FakeJunk([message("one")])
+        let mailbox = FakeMail([message("one")])
         try await run(mailbox, category, confidence)
 
         #expect(await mailbox.moved.isEmpty)
@@ -92,7 +135,7 @@ private func message(_ messageID: String, from sender: String = "Shop <News@shop
 
     @Test func onlySuggestsUntilMovingIsOnThenMovesWithoutJudgingAgain() async throws {
         // More messages than the decisions table of the extension keeps.
-        let mailbox = FakeJunk((0..<250).map { message("\($0)") })
+        let mailbox = FakeMail((0..<250).map { message("\($0)") })
         try await run(mailbox, moving: false)
         #expect(await mailbox.moved.isEmpty)
         #expect(try await actions() == Array(repeating: .suggestInbox, count: 250))
@@ -103,7 +146,7 @@ private func message(_ messageID: String, from sender: String = "Shop <News@shop
     }
 
     @Test func aSuggestionBelowARaisedThresholdStays() async throws {
-        let mailbox = FakeJunk([message("one")])
+        let mailbox = FakeMail([message("one")])
         try await run(mailbox, moving: false)
         try await run(mailbox, threshold: 0.97)
 
@@ -111,7 +154,7 @@ private func message(_ messageID: String, from sender: String = "Shop <News@shop
     }
 
     @Test func puttingAMessageBackKeepsItsSenderInJunk() async throws {
-        let mailbox = FakeJunk([message("one")])
+        let mailbox = FakeMail([message("one")])
         try await run(mailbox)
         await mailbox.receive(message("suggested"))
         try await run(mailbox, moving: false)
@@ -126,7 +169,7 @@ private func message(_ messageID: String, from sender: String = "Shop <News@shop
     }
 
     @Test func aCopyInAnotherAccountIsNotAPutBackMessage() async throws {
-        let mailbox = FakeJunk([message("one", account: "work")])
+        let mailbox = FakeMail([message("one", account: "work")])
         try await run(mailbox)
         await mailbox.receive(message("one", account: "home"))
         try await run(mailbox)
@@ -135,7 +178,7 @@ private func message(_ messageID: String, from sender: String = "Shop <News@shop
     }
 
     @Test func aFailedMoveIsRetriedWithoutJudgingAgain() async throws {
-        let mailbox = FakeJunk([message("one")], failingMoves: 1)
+        let mailbox = FakeMail([message("one")], failingMoves: 1)
         #expect(try await run(mailbox).failures.count == 1)
         #expect(try await run(mailbox).failures.isEmpty)
 
@@ -144,23 +187,65 @@ private func message(_ messageID: String, from sender: String = "Shop <News@shop
     }
 
     @Test func aMoveThatMailDidNotCarryOutDoesNotRejectTheSender() async throws {
-        let mailbox = FakeJunk([message("one")], ignoresMoves: true)
+        let mailbox = FakeMail([message("one")], move: .ignored)
         for _ in 1...2 {
             #expect(try await run(mailbox).failures.count == 1)
             #expect(try await actions() == [.suggestInbox])
         }
+        #expect(await mailbox.moved.count == 2)
+    }
+
+    @Test func aMessageThatGmailLeftInTheArchiveIsMovedAgain() async throws {
+        let mailbox = FakeMail([message("one")], move: .fallsIntoArchive)
+        let summary = try await run(mailbox)
+
+        #expect(summary.failures.isEmpty)
+        #expect(summary.records.map(\.action) == [.moveToInbox])
+        #expect(await mailbox.inbox.map(\.messageID) == ["one"])
+        #expect(try await actions() == [.moveToInbox])
+    }
+
+    @Test func aMoveIsFinishedByTheNextRun() async throws {
+        let interrupted = FakeMail([message("one")], move: .fallsIntoArchive, failingSyncs: 1)
+        let stubborn = FakeMail([message("two")], move: .fallsIntoArchive, failingArchiveMoves: 1)
+        for mailbox in [interrupted, stubborn] {
+            #expect(try await run(mailbox).failures.count == 1)
+            #expect(try await actions().first == .movingToInbox)
+            // Even with moving turned off in between: the message is in neither Junk nor the Inbox.
+            #expect(try await run(mailbox, moving: false).failures.isEmpty)
+            #expect(await mailbox.inbox.count == 1)
+            #expect(try await actions().first == .moveToInbox)
+        }
+    }
+
+    @Test func aMessageTheUserRemovedMeanwhileIsLeftAlone() async throws {
+        let mailbox = FakeMail([message("one")], move: .fallsIntoArchive, failingSyncs: 1)
+        try await run(mailbox)
+        await mailbox.emptyArchive()
+        #expect(try await run(mailbox).failures.isEmpty)
+        #expect(try await actions() == [.moveToInbox])
+    }
+
+    @Test func waitsForMailOnlyAfterAMove() async throws {
+        let mailbox = FakeMail([message("one")])
+        try await run(mailbox, moving: false)
+        #expect(await mailbox.syncs == 0)
+        try await run(mailbox)
+        #expect(await mailbox.syncs == 1)
+        try await run(mailbox)
+        #expect(await mailbox.syncs == 1)
     }
 
     @Test func skipsMailSeenOnArrival() async throws {
         try await seenOnArrival.add("one")
-        let mailbox = FakeJunk([message("one")])
+        let mailbox = FakeMail([message("one")])
         try await run(mailbox)
 
         #expect(await mailbox.read.isEmpty)
     }
 
     @Test func anUnreadableMessageIsReportedAndRetried() async throws {
-        let mailbox = FakeJunk([message("one"), message("two")], unreadable: ["one"])
+        let mailbox = FakeMail([message("one"), message("two")], unreadable: ["one"])
         for _ in 1...2 {
             #expect(try await run(mailbox, .spam).failures.count == 1)
         }
@@ -168,14 +253,14 @@ private func message(_ messageID: String, from sender: String = "Shop <News@shop
     }
 
     @Test func ignoresMailWithoutMessageID() async throws {
-        let mailbox = FakeJunk([message("")])
+        let mailbox = FakeMail([message("")])
         try await run(mailbox)
         #expect(await mailbox.read.isEmpty)
     }
 
     @Test func aDamagedLedgerStopsTheReview() async throws {
         try Data("[".utf8).write(to: ledgerURL)
-        let mailbox = FakeJunk([message("one")])
+        let mailbox = FakeMail([message("one")])
         await #expect(throws: (any Error).self) { try await run(mailbox) }
         #expect(await mailbox.moved.isEmpty)
     }

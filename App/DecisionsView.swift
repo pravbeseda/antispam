@@ -50,7 +50,7 @@ struct DecisionsView: View {
         case .classified(_, .moveToJunk): .purple
         case .classified(_, .highlight): .yellow
         case .classified(_, .flagPromo): .blue
-        case .classified(_, .moveToInbox), .classified(_, .suggestInbox): .green
+        case .classified(_, .suggestInbox), .classified(_, .movingToInbox), .classified(_, .moveToInbox): .green
         case .classified(_, .keepInJunk), .classified(_, .none): .primary
         }
     }

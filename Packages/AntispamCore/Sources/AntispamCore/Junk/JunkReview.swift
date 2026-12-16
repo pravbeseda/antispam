@@ -14,13 +14,33 @@ public struct JunkMessage: Sendable, Equatable {
     }
 
     /// Mail's own ID changes when a message moves, and a message sent to two accounts has one Message-ID.
-    var key: String { "\(account) \(messageID)" }
+    struct Key: Hashable, CustomStringConvertible {
+        let account: String
+        let messageID: String
+
+        var description: String { "\(account) \(messageID)" }
+    }
+
+    var key: Key { Key(account: account, messageID: messageID) }
+}
+
+extension JunkMessage.Key {
+    /// Mail's account IDs have no spaces.
+    init?(_ description: String) {
+        guard let space = description.firstIndex(of: " ") else { return nil }
+        self.init(account: String(description[..<space]), messageID: String(description[description.index(after: space)...]))
+    }
 }
 
 public protocol JunkMailbox: Sendable {
     func messages() async throws -> [JunkMessage]
     func source(of message: JunkMessage) async throws -> Data
     func moveToInbox(_ message: JunkMessage) async throws
+    /// Returns once Mail has had time to compare its mailboxes with the servers.
+    func sync() async throws
+    func inboxMessageIDs(account: String) async throws -> Set<String>
+    /// Returns false if the account's archive does not hold the message.
+    func moveFromArchiveToInbox(account: String, messageID: String) async throws -> Bool
 }
 
 /// Looks for good mail that a server or Mail's own filter put into Junk.
@@ -59,25 +79,30 @@ public struct JunkReview: Sendable {
         let rejectedSenders = Set(known.values.filter { $0.action == .keepInJunk }.compactMap(\.senderAddress))
         // The extension sees mail that arrives in Inbox: if it is in Junk now, the user or the extension put it there.
         let seen = try await seenOnArrival.values()
-        var moved: [(message: JunkMessage, record: DecisionRecord)] = []
 
         for message in messages {
             if let sender = DecisionRecord.senderAddress(in: message.sender), rejectedSenders.contains(sender) { continue }
-            let decided = known[message.key]
+            let decided = known[message.key.description]
             if decided == nil, seen.contains(message.messageID) { continue }
             do {
-                var record = if let decided { decided } else { try await judge(message) }
+                let record = if let decided { decided } else { try await judge(message) }
                 if moving, shouldMove(record) {
                     try await mailbox.moveToInbox(message)
-                    record = try await ledger.save(record.changed(to: .moveToInbox), for: message)
-                    moved.append((message, record))
+                    try await ledger.save(record.changed(to: .movingToInbox), for: message.key)
+                } else if record != decided {
+                    summary.records.append(record)
                 }
-                if record != decided { summary.records.append(record) }
             } catch {
                 summary.failures.append(String(describing: error))
             }
         }
-        summary.failures += try await undoUnfinished(moved)
+        do {
+            let finished = try await finishMoves()
+            summary.records += finished.records
+            summary.failures += finished.failures
+        } catch {
+            summary.failures.append(String(describing: error))
+        }
         return summary
     }
 
@@ -86,22 +111,45 @@ public struct JunkReview: Sendable {
         let known = try await ledger.records()
         var rejected: [DecisionRecord] = []
         for message in messages {
-            guard let record = known[message.key], record.action == .moveToInbox else { continue }
-            rejected.append(try await ledger.save(record.changed(to: .keepInJunk), for: message))
+            guard let record = known[message.key.description], record.action == .moveToInbox else { continue }
+            rejected.append(try await ledger.save(record.changed(to: .keepInJunk), for: message.key))
         }
         return rejected
     }
 
-    /// A move that Mail accepted but did not carry out must not look like a message the user put back.
-    private func undoUnfinished(_ moved: [(message: JunkMessage, record: DecisionRecord)]) async throws -> [String] {
-        guard !moved.isEmpty else { return [] }
-        let inJunk = Set(try await mailbox.messages().map(\.key))
+    /// Makes sure that moved messages stay in the Inbox, including those an interrupted run left behind.
+    ///
+    /// Mail takes a message out of Gmail's Junk by copying it to the archive and labelling the copy as Inbox.
+    /// Gmail accepts the label but ignores it, so at the next sync the message is in neither Junk nor the Inbox.
+    /// By then Mail knows the copy, and moving it from the archive works.
+    private func finishMoves() async throws -> (records: [DecisionRecord], failures: [String]) {
+        var finished: [DecisionRecord] = []
         var failures: [String] = []
-        for (message, record) in moved where inJunk.contains(message.key) {
-            try await ledger.save(record.changed(to: .suggestInbox), for: message)
-            failures.append("Mail did not move a message to the Inbox")
+        for isRetry in [false, true] {
+            let moves = try await ledger.unfinishedMoves()
+            guard !moves.isEmpty else { break }
+            try await mailbox.sync()
+
+            let inJunk = Set(try await mailbox.messages().map(\.key))
+            var inboxes: [String: Set<String>] = [:]
+            for (key, record) in moves {
+                if inboxes[key.account] == nil { inboxes[key.account] = try await mailbox.inboxMessageIDs(account: key.account) }
+                let isInInbox = inboxes[key.account]?.contains(key.messageID) == true
+                if !isInInbox, isRetry {
+                    // Still in Junk, it is a suggestion again, so that it does not look like a message the user put back.
+                    if inJunk.contains(key) { try await ledger.save(record.changed(to: .suggestInbox), for: key) }
+                    failures.append("The message did not reach the Inbox: \(record.subject)")
+                    continue
+                }
+                if !isInInbox {
+                    if inJunk.contains(key) { continue }
+                    if try await mailbox.moveFromArchiveToInbox(account: key.account, messageID: key.messageID) { continue }
+                    // In none of the three: the user has already dealt with it.
+                }
+                finished.append(try await ledger.save(record.changed(to: .moveToInbox), for: key))
+            }
         }
-        return failures
+        return (finished, failures)
     }
 
     private func judge(_ message: JunkMessage) async throws -> DecisionRecord {
@@ -111,7 +159,7 @@ public struct JunkReview: Sendable {
             from: message.sender,
             subject: parsed.values(of: "Subject").first ?? "",
             outcome: .classified(classification, policy.isGood(classification) ? .suggestInbox : .none)
-        ), for: message)
+        ), for: message.key)
     }
 
     private func shouldMove(_ record: DecisionRecord) -> Bool {

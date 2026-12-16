@@ -52,7 +52,7 @@ final class MessageActionHandler: NSObject, MEMessageActionHandler, Sendable {
         case .moveToJunk: return .action(.moveToJunk)
         case .highlight: return .actions([.setBackgroundColor(.yellow), .flag(.gray)])
         case .flagPromo: return .action(.flag(.purple))
-        case .moveToInbox, .suggestInbox, .keepInJunk, .none: return nil
+        case .suggestInbox, .movingToInbox, .moveToInbox, .keepInJunk, .none: return nil
         }
     }
 }

@@ -50,6 +50,7 @@ log show --last 1h --predicate 'subsystem == "com.kalugaman.antispam"'
 The review only lists what it would move until **Move good mail from Junk to Inbox** is turned on in the app. The list is under **Junk review** in the decisions table, as `suggestInbox`; turning the option on moves those messages at the next run.
 
 - Every message is judged once.
+- After a move the review waits a minute and checks that the message stayed in the Inbox: Gmail tends to leave it in All Mail instead, and then the review moves it again from there. A move it could not finish is shown as `movingToInbox` and continued by the next run.
 - Put a moved message back into Junk and it stays there, together with all other mail from its sender; the table shows it as `keepInJunk`. To start over, delete `junk-ledger.json` from the App Group container (`~/Library/Group Containers/<team id>.com.kalugaman.antispam/`): all of Junk is judged again and the rejected senders are forgotten.
 - Mail that the extension already saw on arrival is skipped: if it is in Junk now, you or the extension put it there. MailKit does not say which account a message came to, so this also skips a copy in the Junk of another account.
 - `promo` and anything below the threshold stays in Junk.

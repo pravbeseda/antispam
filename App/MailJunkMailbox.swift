@@ -50,15 +50,68 @@ struct MailJunkMailbox: JunkMailbox {
         _ = try run("""
             set theMessage to \(Self.reference(to: message))
             set accountID to id of account of mailbox of theMessage
+            set junk mail status of theMessage to false
+            \(Self.move("theMessage", toInboxOf: "accountID"))
+            """)
+    }
+
+    func sync() async throws {
+        _ = try run("check for new mail")
+        // Mail does not report the end of a check; comparing Gmail took about 20 seconds here.
+        try await Task.sleep(for: .seconds(60))
+    }
+
+    func inboxMessageIDs(account: String) throws -> Set<String> {
+        let result = try run("""
             repeat with candidate in mailboxes of inbox
-                if id of account of candidate is accountID then
-                    set junk mail status of theMessage to false
-                    move theMessage to contents of candidate
+                if id of account of candidate is \(try Self.literal(account)) then return message id of messages of candidate
+            end repeat
+            error "The account has no inbox"
+            """)
+        return Set(result.items.compactMap(\.stringValue))
+    }
+
+    func moveFromArchiveToInbox(account: String, messageID: String) throws -> Bool {
+        let accountID = try Self.literal(account)
+        let archive = try run("""
+            repeat with box in mailboxes of account id \(accountID)
+                if name of box is "All Mail" then return {id of messages of box, message id of messages of box}
+            end repeat
+            return {{}, {}}
+            """).items
+        guard archive.count == 2, archive[0].numberOfItems == archive[1].numberOfItems
+        else { throw ScriptError(description: "Unexpected list of archived messages") }
+        guard let index = archive[1].items.firstIndex(where: { $0.stringValue == messageID }) else { return false }
+        _ = try run("""
+            repeat with box in mailboxes of account id \(accountID)
+                if name of box is "All Mail" then
+                    set theMessage to first message of box whose id is \(archive[0].items[index].int32Value)
+                    \(Self.move("theMessage", toInboxOf: accountID))
                     return
                 end if
             end repeat
-            error "The message's account has no inbox"
             """)
+        return true
+    }
+
+    private static func move(_ message: String, toInboxOf accountID: String) -> String {
+        """
+        set moved to false
+        repeat with candidate in mailboxes of inbox
+            if id of account of candidate is \(accountID) then
+                move \(message) to contents of candidate
+                set moved to true
+                exit repeat
+            end if
+        end repeat
+        if not moved then error "The message's account has no inbox"
+        """
+    }
+
+    /// Account IDs come from Mail and are UUIDs; anything else does not belong in a script.
+    private static func literal(_ accountID: String) throws -> String {
+        guard UUID(uuidString: accountID) != nil else { throw ScriptError(description: "Unexpected account ID") }
+        return "\"\(accountID)\""
     }
 
     /// Only the numeric ID goes into a script: a Message-ID is written by the sender and could carry code.
