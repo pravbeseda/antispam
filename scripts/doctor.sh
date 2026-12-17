@@ -50,11 +50,18 @@ if [[ $latest_action == *"Left untouched: "* ]]; then
   report "Jev check failed: ${failure%% |*}"
 fi
 
-# 4. The app is installed.
+# 4. The latest junk review failed (Jev error, no permission to control Mail).
+latest_review=$(latest 'subsystem == "com.kalugaman.antispam" AND category == "junk-review"')
+if [[ $latest_review == *"Junk review failed: "* ]]; then
+  failure=${latest_review#*Junk review failed: }
+  report "Junk review failed: ${failure%% |*}"
+fi
+
+# 5. The app is installed.
 installed=/Applications/Antispam.app
 [[ -d $installed ]] || report "Antispam is not installed in /Applications. Run scripts/install.sh."
 
-# 5. Mail runs the installed version: it keeps the old extension loaded after a reinstall until it is reopened.
+# 6. Mail runs the installed version: it keeps the old extension loaded after a reinstall until it is reopened.
 appex_info=$installed/Contents/PlugIns/AntispamMailExtension.appex/Contents/Info.plist
 if [[ -n $latest_action && -f $appex_info ]]; then
   installed_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$appex_info")

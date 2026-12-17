@@ -10,6 +10,8 @@ An Apple Mail extension for macOS that classifies every newly received message, 
 
 The threshold defaults to 0.9. On any error — no API key, network failure, unexpected response — the message is left untouched.
 
+Every 30 minutes, while Mail is running, it also looks for good mail that a server or Mail itself put into Junk: `legit` with confidence ≥ threshold goes back to the Inbox. See [Junk review](#junk-review).
+
 ## Requirements
 
 - macOS 14 or later
@@ -31,15 +33,32 @@ The threshold defaults to 0.9. On any error — no API key, network failure, une
    scripts/install.sh
    ```
 
-   It builds a Release copy into `/Applications/Antispam.app`, unregisters other copies of the extension (two registered copies make Mail fail with PlugInKit error 16) and installs the watchdog LaunchAgent.
+   It builds a Release copy into `/Applications/Antispam.app`, unregisters other copies of the extension (two registered copies make Mail fail with PlugInKit error 16) and installs the LaunchAgents for the watchdog and the junk review.
 
 3. Quit and reopen Mail, then enable Antispam in Mail → Settings → Extensions.
 4. Open Antispam, paste the API key, set the threshold, press **Save** and **Test connection**.
+5. Allow Antispam to control Mail when macOS asks; the junk review needs it.
 
-The app shows the latest 200 decisions. They also go to the system log:
+The app shows the latest 200 decisions about new mail and all decisions of the junk review. They also go to the system log:
 
 ```sh
 log show --last 1h --predicate 'subsystem == "com.kalugaman.antispam"'
+```
+
+## Junk review
+
+The review only lists what it would move until **Move good mail from Junk to Inbox** is turned on in the app. The list is under **Junk review** in the decisions table, as `suggestInbox`; turning the option on moves those messages at the next run.
+
+- Every message is judged once.
+- After a move the review checks that the message stayed in the Inbox, a minute later and again in the next run: Gmail tends to leave it in All Mail instead, and then the review moves it again from there. Until that is confirmed, the table shows `movingToInbox`. If you archive such a Gmail message yourself before the next run, it comes back to the Inbox once.
+- Put a moved message back into Junk and it stays there, together with all other mail from its sender; the table shows it as `keepInJunk`. To start over, delete `junk-ledger.json` from the App Group container (`~/Library/Group Containers/<team id>.com.kalugaman.antispam/`): all of Junk is judged again and the rejected senders are forgotten.
+- Mail that the extension already saw on arrival is skipped: if it is in Junk now, you or the extension put it there. MailKit does not say which account a message came to, so this also skips a copy in the Junk of another account.
+- `promo` and anything below the threshold stays in Junk.
+
+Run it by hand:
+
+```sh
+/Applications/Antispam.app/Contents/MacOS/Antispam --review-junk
 ```
 
 ## Versions
@@ -56,7 +75,7 @@ The app shows its own version next to the version of the extension Mail last ran
 
 ## Watchdog
 
-`scripts/doctor.sh` checks that filtering works: Mail can reach the extension, the extension has not crashed, the latest Jev check succeeded, the app is in `/Applications`, and Mail runs the installed version.
+`scripts/doctor.sh` checks that filtering works: Mail can reach the extension, the extension has not crashed, the latest Jev check and junk review succeeded, the app is in `/Applications`, and Mail runs the installed version.
 
 ```sh
 scripts/doctor.sh --since 6h
@@ -76,16 +95,17 @@ Debug builds use their own bundle ID (`com.kalugaman.antispam.debug`), so they d
 | Path | Contents |
 |------|----------|
 | `project.yml` | XcodeGen spec: host app and Mail extension |
-| `App/` | SwiftUI host app: API key, threshold, decisions table |
+| `App/` | SwiftUI host app: API key, threshold, decisions table; junk review through Mail's scripting interface |
 | `MailExtension/` | `MEMessageActionHandler` that turns a Jev answer into a Mail action |
 | `Shared/` | settings shared through the App Group |
-| `Packages/AntispamCore/` | pure logic: MIME parser, Jev client, spam policy, decision log |
+| `Packages/AntispamCore/` | pure logic: MIME parser, Jev client, spam policy, junk review, decision log |
 | `scripts/` | install, watchdog, icon rendering |
 
 ## Limitations
 
-- Only newly received messages are checked, not existing mail.
-- Key headers, up to 8000 characters of plain-text body and link domains of every message are sent to TypeSafe servers.
+- Only newly received messages and Junk are checked, not other existing mail.
+- A message you put into Junk on another device before Mail on this Mac received it can be moved back once.
+- Key headers, up to 8000 characters of plain-text body and link domains of every checked message, Junk included, are sent to TypeSafe servers.
 - The API key is stored in plain text in the App Group container.
 - Jev is less accurate on Russian than on English.
 - A Personal Team build stops working when the development certificate expires; rerun `scripts/install.sh` after renewing it.

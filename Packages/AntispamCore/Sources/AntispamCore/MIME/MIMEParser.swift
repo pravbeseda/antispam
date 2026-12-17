@@ -8,6 +8,12 @@ public struct ParsedMessage: Sendable {
     public func values(of name: String) -> [String] {
         headers.filter { $0.name.caseInsensitiveCompare(name) == .orderedSame }.map(\.value)
     }
+
+    /// Without the angle brackets, the way Mail's scripting interface reports it.
+    public var messageID: String? {
+        let id = values(of: "Message-ID").first?.trimmingCharacters(in: CharacterSet(charactersIn: "<> \t"))
+        return id?.isEmpty == false ? id : nil
+    }
 }
 
 public enum MIMEParser {

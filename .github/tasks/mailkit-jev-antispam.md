@@ -54,14 +54,19 @@ Packages/AntispamCore/      # pure logic, tested with `swift test`
 10. **Watchdog** — `scripts/doctor.sh` reports: Mail cannot reach the extension, extension crash reports, a failed latest decision (Jev error, missing key), the app missing from `/Applications`. Failures superseded by a later successful decision are ignored. `install.sh` installs a LaunchAgent that runs it with `--notify` at load and every 30 minutes (output in `~/Library/Logs/Antispam/watchdog.log`).
    Verify: `scripts/doctor.sh --since 3h` finds the 10:24 crash; the agent's first run exits 0.
 
+11. **Junk review** — `Antispam --review-junk`, started by a LaunchAgent every 30 minutes, reads Junk of all accounts through Mail's scripting interface (MailKit cannot reach existing mail or move to the Inbox) and moves `legit` with confidence ≥ threshold to the Inbox of the same account. Each message is judged once per account, which `junk-ledger.json` in the App Group remembers without a limit; mail the extension saw on arrival (`seen-messages.json`) is skipped. A moved message found in Junk again means the user rejected its sender, whose mail is then left in Junk. Until the option is turned on in the app, good mail is only listed.
+   Mail takes a message out of Gmail's Junk by copying it to All Mail and adding the Inbox label; Gmail answers OK but ignores the label of a fresh copy, so the message drops out of the Inbox at the next sync. The review therefore syncs after moving, repeats a lost move from All Mail, and confirms a move only in the next run, since Mail does not report when it has synced.
+   Verify: `swift test` green; a run with the option off lists suggestions and moves nothing; with it on, the listed messages land in the Inbox.
+
 ## Risks
 
 - The API key is stored in plain text in the App Group container; revoke it in the TypeSafe console if it leaks.
 - The development certificate expires 2027-10-05; rebuild with `scripts/install.sh` after renewing it.
 - Jev accuracy on Russian is lower than on English (vendor docs); step 8 measures it.
 - Every incoming message leaves the Mac for TypeSafe servers; zero data retention is enterprise-only.
-- `MEMessageActionHandler` runs on newly received messages only, not on existing mail.
+- `MEMessageActionHandler` runs on newly received messages only, not on existing mail; only Junk is reviewed separately.
+- Phishing that Jev takes for `legit` is moved from Junk to the Inbox.
 
 ## Out of scope
 
-Sender allow/block lists, learning from user corrections, distribution (Developer ID / App Store), IMAP daemon.
+Sender allow/block lists, learning from user corrections (except the senders rejected in the junk review), distribution (Developer ID / App Store), IMAP daemon.

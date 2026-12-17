@@ -42,10 +42,13 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         AppGroupIdentifier: $(APP_GROUP_ID)
+        NSAppleEventsUsageDescription: Antispam looks for good mail in Junk and moves it to the Inbox.
     entitlements:
       path: App/App.entitlements
       properties:
         com.apple.security.app-sandbox: true
+        com.apple.security.automation.apple-events: true
+        com.apple.security.temporary-exception.apple-events: [com.apple.mail]
         com.apple.security.network.client: true
         com.apple.security.application-groups: [$(APP_GROUP_ID)]
     dependencies:

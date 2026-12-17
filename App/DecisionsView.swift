@@ -2,13 +2,27 @@ import AntispamCore
 import SwiftUI
 
 struct DecisionsView: View {
-    let log: DecisionLog
+    private enum Source: String, CaseIterable {
+        case newMail = "New mail"
+        case junk = "Junk review"
+    }
 
+    let settings: SharedSettings
+
+    @State private var source = Source.newMail
     @State private var records: [DecisionRecord] = []
 
     var body: some View {
         VStack(alignment: .leading) {
-            Text("Recent decisions").font(.headline)
+            HStack {
+                Text("Recent decisions").font(.headline)
+                Picker("Recent decisions", selection: $source) {
+                    ForEach(Source.allCases, id: \.self) { Text($0.rawValue) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+            }
             Table(records) {
                 TableColumn("Time") { Text($0.date, format: .dateTime.day().month().hour().minute()).foregroundStyle(Self.tint($0.outcome)) }
                     .width(110)
@@ -18,10 +32,13 @@ struct DecisionsView: View {
             }
         }
         .padding()
-        .task {
-            // The Mail extension appends to the log in the background; poll to show new rows.
+        .task(id: source) {
+            // The Mail extension and the junk review record decisions in the background; poll to show new rows.
             while !Task.isCancelled {
-                records = await log.records()
+                records = switch source {
+                case .newMail: await DecisionLog(fileURL: settings.decisionLogURL).records()
+                case .junk: (try? await JunkLedger(fileURL: settings.junkLedgerURL).newestFirst()) ?? []
+                }
                 try? await Task.sleep(for: .seconds(5))
             }
         }
@@ -33,7 +50,8 @@ struct DecisionsView: View {
         case .classified(_, .moveToJunk): .purple
         case .classified(_, .highlight): .yellow
         case .classified(_, .flagPromo): .blue
-        case .classified(_, .none): .primary
+        case .classified(_, .suggestInbox), .classified(_, .movingToInbox), .classified(_, .moveToInbox): .green
+        case .classified(_, .keepInJunk), .classified(_, .none): .primary
         }
     }
 
